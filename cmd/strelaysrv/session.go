@@ -51,7 +51,7 @@ func newSession(serverid, clientid syncthingprotocol.DeviceID, sessionLimitBps i
 		clientid:  clientid,
 		rateLimit: makeRateLimitFunc(sessionRateLimit, globalRateLimit),
 		limiter:   sessionRateLimit,
-		connsChan: make(chan net.Conn),
+		readyChan: make(chan struct{}, 1),
 		conns:     make([]net.Conn, 0, 2),
 	}
 
@@ -116,7 +116,8 @@ type session struct {
 	rateLimit func(bytes int)
 	limiter   *rate.Limiter
 
-	connsChan chan net.Conn
+	readyChan chan struct{}
+	closed    bool
 	conns     []net.Conn
 }
 
@@ -125,12 +126,21 @@ func (s *session) AddConnection(conn net.Conn) bool {
 		log.Println("New connection for", s, "from", conn.RemoteAddr())
 	}
 
-	select {
-	case s.connsChan <- conn:
-		return true
-	default:
+	s.mut.Lock()
+	defer s.mut.Unlock()
+
+	if s.closed || len(s.conns) >= 2 {
+		return false
 	}
-	return false
+
+	s.conns = append(s.conns, conn)
+	if len(s.conns) == 2 {
+		select {
+		case s.readyChan <- struct{}{}:
+		default:
+		}
+	}
+	return true
 }
 
 func (s *session) Serve() {
@@ -140,50 +150,39 @@ func (s *session) Serve() {
 		log.Println("Session", s, "serving")
 	}
 
-	for {
-		select {
-		case conn := <-s.connsChan:
-			s.mut.Lock()
-			s.conns = append(s.conns, conn)
-			s.mut.Unlock()
-			// We're the only ones mutating s.conns, hence we are free to read it.
-			if len(s.conns) < 2 {
-				continue
-			}
-
-			close(s.connsChan)
-
-			if debug {
-				log.Println("Session", s, "starting between", s.conns[0].RemoteAddr(), "and", s.conns[1].RemoteAddr())
-			}
-
-			wg := sync.WaitGroup{}
-
-			var err0 error
-			wg.Go(func() { err0 = s.proxy(s.conns[0], s.conns[1]) })
-
-			var err1 error
-			wg.Go(func() { err1 = s.proxy(s.conns[1], s.conns[0]) })
-
-			sessionMut.Lock()
-			activeSessions = append(activeSessions, s)
-			sessionMut.Unlock()
-
-			wg.Wait()
-
-			if debug {
-				log.Println("Session", s, "ended, outcomes:", err0, "and", err1)
-			}
-			goto done
-
-		case <-timedout:
-			if debug {
-				log.Println("Session", s, "timed out")
-			}
-			goto done
+	select {
+	case <-s.readyChan:
+		if debug {
+			log.Println("Session", s, "starting between", s.conns[0].RemoteAddr(), "and", s.conns[1].RemoteAddr())
 		}
+
+		wg := sync.WaitGroup{}
+
+		var err0 error
+		wg.Go(func() { err0 = s.proxy(s.conns[0], s.conns[1]) })
+
+		var err1 error
+		wg.Go(func() { err1 = s.proxy(s.conns[1], s.conns[0]) })
+
+		sessionMut.Lock()
+		activeSessions = append(activeSessions, s)
+		sessionMut.Unlock()
+
+		wg.Wait()
+
+		if debug {
+			log.Println("Session", s, "ended, outcomes:", err0, "and", err1)
+		}
+
+	case <-timedout:
+		if debug {
+			log.Println("Session", s, "timed out")
+		}
+		s.mut.Lock()
+		s.closed = true
+		s.mut.Unlock()
 	}
-done:
+
 	// We can end up here in 3 cases:
 	// 1. Timeout joining, in which case there are potentially entries in pendingSessions
 	// 2. General session end/timeout, in which case there are entries in activeSessions
@@ -238,6 +237,7 @@ func (s *session) HasParticipant(id syncthingprotocol.DeviceID) bool {
 
 func (s *session) CloseConns() {
 	s.mut.Lock()
+	s.closed = true
 	for _, conn := range s.conns {
 		conn.Close()
 	}
